@@ -17,3 +17,9 @@ lint:
 
 test-integration:
 	$(VENV)/bin/python -m unittest discover -s tests/integration -v
+
+.PHONY: help
+help:
+	@awk -F ':.*## ' '/^kanban@[a-z-]+:.*## / {printf "make %-22s %s\n", $$1, $$2}' $(filter %/ai-agents-skills/Makefile.inc,$(MAKEFILE_LIST)) /dev/null
+
+-include $(HOME)/libs/ai-agents-skills/Makefile.inc
