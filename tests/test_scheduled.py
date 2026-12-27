@@ -93,6 +93,88 @@ class ScheduledTests(unittest.TestCase):
             self.assertEqual(len(LocalStorage(root / 'monthly').list('project', 'mariadb')), 1)
             self.assertEqual(len(LocalStorage(root / 'weekly').list('project', 'mariadb')), 1)
 
+    def test_daily_only_reads_exact_manifest_and_rejects_bad_bytes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = self.settings(root, CLI_BACKUP_PERIOD_MONTHLY='false', CLI_BACKUP_PERIOD_WEEKLY='false')
+            now = datetime.fromisoformat('2026-06-03T03:00:00+00:00')
+            source = root / 'source'
+            source.write_bytes(b'good')
+            manifest = make_manifest(source, 'project', 'mariadb', '2026-06-03.one.sql.gz', now.isoformat())
+            store = LocalStorage(root / 'daily')
+            store.put(source, manifest)
+            with patch.object(LocalStorage, 'list', side_effect=AssertionError('history scan')), \
+                    patch('cli_backup.scheduled.capture_source') as capture:
+                backup_database(settings, None, 'one', root, now)
+                (store.directory(manifest) / manifest.artifact).write_bytes(b'evil')
+                (root / 'retry').mkdir()
+                with self.assertRaisesRegex(ValueError, 'checksum'):
+                    backup_database(settings, None, 'one', root / 'retry', now)
+                capture.assert_not_called()
+
+    def test_daily_repairs_only_matching_partial_and_rejects_conflict(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            settings = self.settings(root, CLI_BACKUP_PERIOD_MONTHLY='false', CLI_BACKUP_PERIOD_WEEKLY='false')
+            now = datetime.fromisoformat('2026-06-03T03:00:00+00:00')
+            source = root / 'source'
+            source.write_bytes(b'good')
+            manifest = make_manifest(source, 'project', 'mariadb', '2026-06-03.one.sql.gz', now.isoformat())
+            original = LocalStorage(root / 'original')
+            original.put(source, manifest)
+            with patch('cli_backup.scheduled.capture_source') as capture:
+                for case in ('match', 'mismatch', 'conflict'):
+                    work = root / case
+                    other = LocalStorage(work / 'other')
+                    folder = other.directory(manifest)
+                    folder.mkdir(parents=True)
+                    artifact = folder / manifest.artifact
+                    metadata = folder / (manifest.artifact + '.json')
+                    content = b'good' if case == 'match' else b'evil'
+                    artifact.write_bytes(content)
+                    if case == 'conflict':
+                        different = make_manifest(artifact, 'project', 'mariadb', manifest.artifact, now.isoformat())
+                        metadata.write_bytes(different.encode())
+                    with patch('cli_backup.scheduled.stores', return_value=[('local', original), ('s3', other)]):
+                        if case == 'match':
+                            backup_database(settings, None, 'one', work, now)
+                            self.assertEqual(metadata.read_bytes(), manifest.encode())
+                        else:
+                            with self.assertRaisesRegex(ValueError, 'disagree' if case == 'conflict' else 'daily-publish'):
+                                backup_database(settings, None, 'one', work, now)
+                            if case == 'conflict':
+                                self.assertEqual(metadata.read_bytes(), different.encode())
+                            else:
+                                self.assertFalse(metadata.exists())
+                    self.assertEqual(artifact.read_bytes(), content)
+                capture.assert_not_called()
+
+    def test_safe_failure_summary_follows_last_database(self):
+        import io
+        from cli_backup.scheduled import main
+        from botocore.exceptions import ClientError
+        from unittest.mock import Mock
+        from cli_backup.storage import S3Storage
+        client = Mock()
+        client.get_paginator.return_value.paginate.side_effect = [
+            ClientError({'Error': {'Code': 'AccessDenied', 'Message': 'PRIVATE'}}, 'ListObjectsV2'), []]
+        def capture(settings, cfg, name, path, tmp):
+            path.write_bytes(b'dump')
+        with tempfile.TemporaryDirectory() as tmp, patch.dict('os.environ', {
+                'CLI_BACKUP_PROJECT_NAME': 'project', 'CLI_BACKUP_DB_CONTAINER': 'db',
+                'CLI_BACKUP_LOCAL_ROOT': tmp, 'CLI_BACKUP_PERIOD_MONTHLY': 'false'}, clear=True), \
+                patch('cli_backup.scheduled.lower_cpu_priority'), \
+                patch('cli_backup.scheduled.connection', return_value=(None, ['one', 'two'], '')), \
+                patch('cli_backup.scheduled.stores', return_value=[('s3', S3Storage(client, 'bucket'))]), \
+                patch('cli_backup.scheduled.capture_source', side_effect=capture), \
+                patch('cli_backup.scheduled.put_with_recovery'), patch('sys.stderr', new_callable=io.StringIO) as log, \
+                patch('sys.stdout', log):
+            self.assertEqual(main(['backup']), 1)
+            output = log.getvalue()
+            self.assertNotIn('PRIVATE', output)
+            self.assertIn('two.sql.gz', output)
+            self.assertRegex(output.split('two.sql.gz')[-1], 'one.*daily.*s3.*AccessDenied')
+
     def test_daily_idempotent_and_gzip(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -296,7 +378,7 @@ class RecoveryAndDestinationsTests(unittest.TestCase):
                 def capture(_settings, _cfg, _name, path, _tmp):
                     path.write_bytes(b'dump')
                     return None
-                with patch('cli_backup.scheduled.stores', return_value=[('s3', 's3'), ('local', 'local')]), patch('cli_backup.scheduled.list_store', side_effect=listing), patch('cli_backup.scheduled.capture_source', side_effect=capture), patch('cli_backup.scheduled.put_with_recovery', side_effect=lambda store, *_: writes.append(store)), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                with patch('cli_backup.scheduled.stores', return_value=[('s3', 's3'), ('local', 'local')]), patch('cli_backup.scheduled.list_store', side_effect=listing), patch('cli_backup.scheduled.lookup_daily', side_effect=lambda store, *args: listing(store, *args) or None), patch('cli_backup.scheduled.capture_source', side_effect=capture), patch('cli_backup.scheduled.put_with_recovery', side_effect=lambda store, *_: writes.append(store)), contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
                     with self.assertRaisesRegex(ValueError, 'incomplete'):
                         (direct_period_backups if direct else backup_database)(settings, None, 'one', root, datetime.fromisoformat('2026-06-03T03:00:00+00:00'))
                 self.assertEqual(writes, ['local'])

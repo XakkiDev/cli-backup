@@ -15,6 +15,56 @@ class FakeS3:
 
 
 class StorageTests(unittest.TestCase):
+    def test_history_rechecks_listed_missing_manifest(self):
+        from botocore.exceptions import ClientError
+        from unittest.mock import Mock, patch
+        from cli_backup.storage import s3_list
+        client = Mock()
+        key = 'daily/project/mysql/old.bin.json'
+        pages = client.get_paginator.return_value.paginate
+        pages.side_effect = [[{'Contents': [{'Key': key}]}], []]
+        client.get_object.side_effect = ClientError({'Error': {'Code': '404'}}, 'GetObject')
+        with patch('time.sleep'), patch('sys.stderr', new_callable=io.StringIO) as log:
+            self.assertEqual(s3_list(S3Storage(client, 'b', 'daily'), 'project', 'mysql'), [])
+            self.assertIn('disappeared', log.getvalue())
+        self.assertEqual(client.get_object.call_count, 3)
+        self.assertEqual(pages.call_args.kwargs['Prefix'], key)
+
+    def test_manifest_races_and_exact_scope(self):
+        from botocore.exceptions import ClientError
+        from unittest.mock import Mock, patch
+        from cli_backup.storage import Manifest, s3_list
+        manifest = Manifest(1, 'project', 'mysql', 'id.bin', '2026-11-10T00:00:00Z', 2, '0' * 64)
+        client = Mock()
+        store = S3Storage(client, 'bucket', 'prefix/daily')
+        key = store.key(manifest) + '.json'
+        listed = [{'Contents': [{'Key': key}, {'Key': key + '.other.json'}]}]
+        paginate = client.get_paginator.return_value.paginate
+        paginate.return_value = listed
+        missing = ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
+        client.head_object.return_value = {'ContentLength': 2}
+        with patch('time.sleep'):
+            client.get_object.side_effect = [missing, {'Body': io.BytesIO(manifest.encode())}]
+            self.assertEqual(s3_list(store, 'project', 'mysql', artifact='id.bin'), [manifest])
+            self.assertEqual(paginate.call_args.kwargs['Prefix'], key)
+            client.get_object.reset_mock()
+            client.get_object.side_effect = missing
+            paginate.side_effect = [listed, [{'Contents': [{'Key': key + '.other.json'}]}]]
+            with patch('sys.stderr', new_callable=io.StringIO) as log:
+                self.assertEqual(s3_list(store, 'project', 'mysql', artifact='id.bin'), [])
+                self.assertIn('disappeared', log.getvalue())
+            self.assertEqual(client.get_object.call_count, 3)
+            paginate.side_effect = None
+            client.get_object.reset_mock()
+            with self.assertRaises(ClientError):
+                s3_list(store, 'project', 'mysql')
+            self.assertEqual(client.get_object.call_count, 3)
+            client.get_object.reset_mock()
+            client.get_object.side_effect = ClientError({'Error': {'Code': 'AccessDenied'}}, 'GetObject')
+            with self.assertRaises(ClientError):
+                s3_list(store, 'project', 'mysql')
+            self.assertEqual(client.get_object.call_count, 1)
+
     def test_local_and_s3_verify(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'data'
