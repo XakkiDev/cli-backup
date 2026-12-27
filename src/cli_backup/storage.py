@@ -10,6 +10,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import time
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -128,6 +129,18 @@ class LocalStorage:
         finally:
             os.unlink(temp)
 
+    def lookup(self, project: str, source: str, artifact: str) -> Manifest | None:
+        path = self.root / validate_project(project) / valid_name(source) / (valid_name(artifact) + '.json')
+        try:
+            stream = path.open('rb')
+        except FileNotFoundError:
+            return None
+        with stream:
+            manifest = Manifest.decode(stream.read(65537))
+        if (manifest.project, manifest.source, manifest.artifact) != (project, source, artifact):
+            raise ValueError('manifest identity mismatch')
+        return manifest
+
     def list(self, project: str, source: str) -> list[Manifest]:
         folder = self.root / validate_project(project) / valid_name(source)
         if not folder.exists():
@@ -220,35 +233,67 @@ def local_get(store: LocalStorage, manifest: Manifest, target: BinaryIO) -> None
         copy_verified(stream, target, manifest)
 
 
-def s3_list(store: S3Storage, project: str, source: str) -> list[Manifest]:
+def _listed_manifest_body(store: S3Storage, key: str):
+    from botocore.exceptions import ClientError
+    for attempt in range(3):
+        try:
+            return store.client.get_object(Bucket=store.bucket, Key=key)['Body']
+        except ClientError as exc:
+            if exc.response.get('Error', {}).get('Code') not in ('404', 'NoSuchKey', 'NotFound'):
+                raise
+            if attempt < 2:
+                time.sleep(0.1 * (attempt + 1))
+                continue
+            pages = store.client.get_paginator('list_objects_v2').paginate(Bucket=store.bucket, Prefix=key)
+            if any(item['Key'] == key for page in pages for item in page.get('Contents', [])):
+                raise
+            print('warning: listed S3 manifest disappeared; skipping', file=sys.stderr)
+            return None
+
+
+def s3_list(store: S3Storage, project: str, source: str, *, artifact: str | None = None) -> list[Manifest]:
+    from botocore.exceptions import ClientError
     project, source = validate_project(project), valid_name(source)
-    prefix = "/".join(p for p in (store.prefix, project, source, "") if p) + "/"
+    prefix = '/'.join(p for p in (store.prefix, project, source) if p) + '/'
+    exact = prefix + valid_name(artifact) + '.json' if artifact is not None else None
     found = []
-    for page in store.client.get_paginator("list_objects_v2").paginate(Bucket=store.bucket, Prefix=prefix):
-        for item in page.get("Contents", []):
-            key = item["Key"]
-            if not key.endswith(".json") or "/" in key[len(prefix):]:
+    for page in store.client.get_paginator('list_objects_v2').paginate(Bucket=store.bucket, Prefix=exact or prefix):
+        for item in page.get('Contents', []):
+            key = item['Key']
+            if exact and key != exact:
                 continue
-            body = store.client.get_object(Bucket=store.bucket, Key=key)["Body"]
+            if not key.startswith(prefix) or not key.endswith('.json') or '/' in key[len(prefix):]:
+                continue
+            body = _listed_manifest_body(store, key)
+            if body is None:
+                continue
             try:
-                manifest = Manifest.decode(body.read(65537))
-            except (ValueError, TypeError, UnicodeError):
-                continue
+                data = body.read(65537)
             finally:
                 body.close()
-            if manifest.project == project and manifest.source == source and store.key(manifest) + ".json" == key:
-                from botocore.exceptions import ClientError
-                try:
-                    info = store.client.head_object(Bucket=store.bucket, Key=store.key(manifest))
-                except ClientError as exc:
-                    if exc.response.get('Error', {}).get('Code') not in ('404', 'NoSuchKey', 'NotFound'):
-                        raise
-                    print(f'incomplete backup: {manifest.artifact} (data missing)', file=sys.stderr)
-                    continue
-                if info.get('ContentLength') != manifest.size:
-                    print(f'incomplete backup: {manifest.artifact} (size mismatch)', file=sys.stderr)
-                    continue
-                found.append(manifest)
+            try:
+                manifest = Manifest.decode(data)
+            except (ValueError, TypeError, UnicodeError):
+                if exact:
+                    raise
+                continue
+            if manifest.project != project or manifest.source != source or store.key(manifest) + '.json' != key:
+                if exact:
+                    raise ValueError('manifest identity mismatch')
+                continue
+            try:
+                info = store.client.head_object(Bucket=store.bucket, Key=store.key(manifest))
+            except ClientError as exc:
+                if exact or exc.response.get('Error', {}).get('Code') not in ('404', 'NoSuchKey', 'NotFound'):
+                    raise
+                print(f'incomplete backup: {manifest.artifact} (data missing)', file=sys.stderr)
+                continue
+            if info.get('ContentLength') != manifest.size:
+                if exact:
+                    raise ValueError('backup checksum or size mismatch')
+                print(f'incomplete backup: {manifest.artifact} (size mismatch)', file=sys.stderr)
+                continue
+            found.append(manifest)
     return sorted(found, key=lambda m: datetime.fromisoformat(m.timestamp.replace('Z', '+00:00')))
 
 

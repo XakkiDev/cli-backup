@@ -214,6 +214,33 @@ def stores(settings: Settings, period: str) -> list[tuple[str, object]]:
     return result
 
 
+class BackupFailure(ValueError):
+    """Only include trusted diagnostics in the end-of-run report."""
+
+
+def failure(operation: str, destination: str, exc: Exception) -> str:
+    from botocore.exceptions import ClientError
+    reason = type(exc).__name__
+    if isinstance(exc, ClientError):
+        code = exc.response.get('Error', {}).get('Code')
+        if code in ('404', 'NotFound', 'NoSuchKey', 'AccessDenied', '403', 'NoSuchBucket',
+                    'SlowDown', 'ServiceUnavailable', 'InternalError', 'PreconditionFailed',
+                    'InvalidAccessKeyId', 'SignatureDoesNotMatch', 'RequestTimeout', '412', '409'):
+            reason = code
+    elif isinstance(exc, ValueError) and str(exc) in (
+            'backup checksum or size mismatch', 'artifact checksum mismatch', 'manifest identity mismatch',
+            'invalid manifest', 'S3 verification failed', 'database dump failed or is empty',
+            'schema object counts changed during dump', 'PostgreSQL dump failed or is empty'):
+        reason = str(exc)
+    return f'operation={operation} destination={destination} reason={reason}'
+
+
+def lookup_daily(store, project: str, source: str, artifact: str):
+    if isinstance(store, LocalStorage):
+        return store.lookup(project, source, artifact)
+    return next(iter(s3_list(store, project, source, artifact=artifact)), None)
+
+
 def list_store(store, project: str, source: str):
     return store.list(project, source) if isinstance(store, LocalStorage) else s3_list(store, project, source)
 
@@ -352,33 +379,41 @@ def period_start(store, project: str, source: str, name: str, available) -> date
 
 
 def period_copies(settings: Settings, name: str, today: date, tmp: Path) -> None:
+    if not settings.weekly and not settings.monthly:
+        return
     previous_month_last = today.replace(day=1) - timedelta(days=1)
     previous_monday = today - timedelta(days=today.weekday() + 7)
     previous_sunday = previous_monday + timedelta(days=6)
     failures = []
     for label, daily in stores(settings, 'daily'):
         try:
+            operation = 'daily-list'
             sources = [m for m in list_store(daily, settings.project, settings.service)
                        if m.artifact.endswith(backup_suffix(settings, name))]
+            operation = 'period-start'
             start = period_start(daily, settings.project, settings.service, name, sources)
             monthly = dict(stores(settings, 'monthly')).get(label)
             weekly = dict(stores(settings, 'weekly')).get(label)
             monthly_selected = []
             if settings.monthly:
+                operation = 'monthly-list'
                 monthly_selected = [m for m in list_store(monthly, settings.project, settings.service)
                                     if m.artifact.endswith(backup_suffix(settings, name))
                                     and m.timestamp[:7] == previous_month_last.isoformat()[:7]]
             if settings.monthly and previous_month_last >= start and today.day >= 3 and not monthly_selected:
                 candidates = [m for m in sources if m.timestamp[:7] == previous_month_last.isoformat()[:7]]
                 if not candidates:
-                    raise ValueError(f'no daily backup for previous month: {name}')
+                    raise BackupFailure('operation=monthly-select destination=' + label + ' reason=no daily backup for previous month')
                 chosen = candidates[-1]
                 file = tmp / (label + '-monthly-' + chosen.artifact)
+                operation = 'monthly-read'
                 get(daily, chosen, file)
+                operation = 'monthly-publish'
                 put_with_recovery(monthly, file, chosen)
                 monthly_selected = [chosen]
                 print(f'{label}: monthly/{chosen.artifact}')
             if settings.weekly and previous_sunday >= start and today.weekday() >= 2:
+                operation = 'weekly-list'
                 existing = [m for m in list_store(weekly, settings.project, settings.service)
                             if m.artifact.endswith(backup_suffix(settings, name))
                             and previous_monday <= date.fromisoformat(m.timestamp[:10]) <= previous_sunday]
@@ -387,17 +422,18 @@ def period_copies(settings: Settings, name: str, today: date, tmp: Path) -> None
                     candidates = [m for m in sources if previous_monday <= date.fromisoformat(m.timestamp[:10]) <= previous_sunday
                                   and m.artifact not in reserved]
                     if not candidates:
-                        raise ValueError(f'no daily backup for previous week: {name}')
+                        raise BackupFailure('operation=weekly-select destination=' + label + ' reason=no daily backup for previous week')
                     chosen = candidates[-1]
                     file = tmp / (label + '-weekly-' + chosen.artifact)
+                    operation = 'weekly-read'
                     get(daily, chosen, file)
+                    operation = 'weekly-publish'
                     put_with_recovery(weekly, file, chosen)
                     print(f'{label}: weekly/{chosen.artifact}')
         except Exception as exc:
-            print(f'{label}: period copy failed ({type(exc).__name__}: {exc})', file=sys.stderr)
-            failures.append(label)
+            failures.append(str(exc) if isinstance(exc, BackupFailure) else failure(operation, label, exc))
     if failures:
-        raise ValueError('period copy incomplete')
+        raise BackupFailure('period copy incomplete: ' + '; '.join(failures))
 
 
 def put_with_recovery(store, artifact: Path, manifest) -> None:
@@ -443,39 +479,44 @@ def backup_database(settings: Settings, cfg: MySQLConfig, name: str, tmp: Path, 
     failed = []
     for label, store in destinations:
         try:
-            found = next((m for m in list_store(store, settings.project, settings.service)
-                          if m.artifact == artifact_name), None)
+            found = lookup_daily(store, settings.project, settings.service, artifact_name)
             if found:
                 existing.append((label, store, found))
             else:
                 missing.append((label, store))
         except Exception as exc:
-            print(f'{label}: daily listing failed ({type(exc).__name__})', file=sys.stderr)
-            failed.append(label)
+            failed.append(failure('daily-lookup', label, exc))
     if not existing and not missing:
-        raise ValueError('daily backup incomplete')
+        raise BackupFailure('daily backup incomplete: ' + '; '.join(failed))
     artifact = tmp / (name + '.sql.gz')
     if existing:
         manifest = existing[0][2]
         if any(item[2] != manifest for item in existing):
-            raise ValueError('daily destinations disagree about the existing backup')
+            raise BackupFailure('operation=daily-compare destination=local,s3 reason=destinations disagree about the existing backup')
         for label, store, current in existing:
             checked = tmp / (label + '-existing-' + name + '.sql.gz')
-            get(store, current, checked)
+            try:
+                get(store, current, checked)
+            except Exception as exc:
+                failed.append(failure('daily-verify', label, exc))
+                raise BackupFailure('daily backup incomplete: ' + '; '.join(failed)) from exc
             if label == existing[0][0]:
                 artifact = checked
     else:
-        before = capture_source(settings, cfg, name, artifact, tmp)
-        manifest = make_manifest(artifact, settings.project, settings.service, artifact_name, now.isoformat(), before)
+        try:
+            before = capture_source(settings, cfg, name, artifact, tmp)
+            manifest = make_manifest(artifact, settings.project, settings.service, artifact_name, now.isoformat(), before)
+        except Exception as exc:
+            failed.append(failure('daily-capture', 'source', exc))
+            raise BackupFailure('daily backup incomplete: ' + '; '.join(failed)) from exc
     for label, store in missing:
         try:
             put_with_recovery(store, artifact, manifest)
             print(f'{label}: daily/{manifest.artifact}')
         except Exception as exc:
-            print(f'{label}: backup failed ({type(exc).__name__})', file=sys.stderr)
-            failed.append(label)
+            failed.append(failure('daily-publish', label, exc))
     if failed:
-        raise ValueError('daily backup incomplete')
+        raise BackupFailure('daily backup incomplete: ' + '; '.join(failed))
     period_copies(settings, name, now.date(), tmp)
 
 
@@ -505,35 +546,41 @@ def direct_period_backups(settings: Settings, cfg: MySQLConfig, name: str, tmp: 
                 else:
                     missing.append((label, store))
             except Exception as exc:
-                print(f'{label}: {period} listing failed ({type(exc).__name__})', file=sys.stderr)
-                failures.append((period, label))
+                failures.append(failure(period + '-list', label, exc))
         if not existing and not missing:
             continue
         if existing:
             manifest = existing[0][2]
             if any(current != manifest for _, _, current in existing):
-                raise ValueError(f'{period} destinations disagree about the existing backup')
+                failures.append(f'operation={period}-compare destination=local,s3 reason=destinations disagree about the existing backup')
+                continue
             artifact = tmp / (period + '-existing-' + name + '.sql.gz')
-            get(existing[0][1], manifest, artifact)
-            for label, store, current in existing[1:]:
-                check = tmp / (period + '-' + label + '-' + name + '.sql.gz')
-                get(store, current, check)
+            try:
+                for label, store, current in existing:
+                    check = artifact if label == existing[0][0] else tmp / (period + '-' + label + '-' + name + '.sql.gz')
+                    get(store, current, check)
+            except Exception as exc:
+                failures.append(failure(period + '-verify', label, exc))
+                continue
         else:
             if new_artifact is None:
                 new_artifact = tmp / ('direct-' + name + '.gz')
-                before = capture_source(settings, cfg, name, new_artifact, tmp)
-                new_manifest = make_manifest(new_artifact, settings.project, settings.service,
-                                             f'{now:%Y-%m-%d}' + backup_suffix(settings, name), now.isoformat(), before)
+                try:
+                    before = capture_source(settings, cfg, name, new_artifact, tmp)
+                    new_manifest = make_manifest(new_artifact, settings.project, settings.service,
+                                                 f'{now:%Y-%m-%d}' + backup_suffix(settings, name), now.isoformat(), before)
+                except Exception as exc:
+                    failures.append(failure(period + '-capture', 'source', exc))
+                    break
             artifact, manifest = new_artifact, new_manifest
         for label, store in missing:
             try:
                 put_with_recovery(store, artifact, manifest)
                 print(f'{label}: {period}/{manifest.artifact}')
             except Exception as exc:
-                print(f'{label}: {period} backup failed ({type(exc).__name__})', file=sys.stderr)
-                failures.append((period, label))
+                failures.append(failure(period + '-publish', label, exc))
     if failures:
-        raise ValueError('period backup incomplete')
+        raise BackupFailure('period backup incomplete: ' + '; '.join(failures))
 
 
 def prune_local_periods(settings: Settings, now: datetime) -> None:
@@ -605,11 +652,14 @@ def main(argv=None) -> int:
                         else:
                             direct_period_backups(settings, cfg, name, tmp, now)
                     except Exception as exc:
-                        print(f'{name}: backup failed ({type(exc).__name__}: {exc})', file=sys.stderr)
-                        failures.append(name)
-                if not failures:
-                    prune_local_periods(settings, datetime.now().astimezone())
-                return 1 if failures else 0
+                        detail = str(exc) if isinstance(exc, BackupFailure) else failure('backup', 'setup', exc)
+                        failures.append(f'{name}: {detail}')
+                if failures:
+                    sys.stdout.flush()
+                    print('Backup failures:', *failures, sep='\n', file=sys.stderr)
+                    return 1
+                prune_local_periods(settings, datetime.now().astimezone())
+                return 0
             chosen = dict(stores(settings, args.period)).get(args.storage)
             if chosen is None:
                 raise ValueError('storage is not configured')
