@@ -1,13 +1,48 @@
 import gzip
+import io
 import tempfile
 import unittest
 from datetime import date, datetime
 from pathlib import Path
 from unittest.mock import patch
 
+from botocore.exceptions import ClientError
+
 from cli_backup.mysql import MySQLConfig, command
 from cli_backup.scheduled import Settings, backup_database, databases, period_copies
-from cli_backup.storage import LocalStorage, make_manifest
+from cli_backup.storage import LocalStorage, S3Storage, make_manifest
+
+
+class PeriodS3:
+    def __init__(self):
+        self.data = {}
+        self.reject = None
+
+    def put_object(self, *, Bucket, Key, Body, IfNoneMatch):
+        if Key == self.reject:
+            raise OSError('injected publication failure')
+        if Key in self.data:
+            raise ClientError({'Error': {'Code': 'PreconditionFailed'}}, 'PutObject')
+        self.data[Key] = Body.read() if hasattr(Body, 'read') else Body
+
+    def get_object(self, *, Bucket, Key):
+        if Key not in self.data:
+            raise ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
+        return {'Body': io.BytesIO(self.data[Key])}
+
+    def head_object(self, *, Bucket, Key):
+        if Key not in self.data:
+            raise ClientError({'Error': {'Code': '404'}}, 'HeadObject')
+        return {'ContentLength': len(self.data[Key])}
+
+    def get_paginator(self, _name): return self
+
+    def paginate(self, *, Bucket, Prefix):
+        return [{'Contents': [{'Key': k} for k in self.data if k.startswith(Prefix)]}]
+
+
+S3_ENV = {'CLI_BACKUP_S3_BUCKET': 'b', 'CLI_BACKUP_S3_ENDPOINT': 'https://storage.invalid',
+          'CLI_BACKUP_S3_REGION': 'test', 'CLI_BACKUP_S3_KEY': 'key', 'CLI_BACKUP_S3_SECRET': 'test'}
 
 
 class ScheduledTests(unittest.TestCase):
@@ -17,6 +52,133 @@ class ScheduledTests(unittest.TestCase):
                'CLI_BACKUP_PERIOD_WEEKLY': 'true'}
         env.update(more)
         return Settings.from_env(env)
+
+    def test_local_retention_config(self):
+        daily = {'CLI_BACKUP_PERIOD_WEEKLY': 'false', 'CLI_BACKUP_PERIOD_MONTHLY': 'false'}
+        keep = {'CLI_BACKUP_LOCAL_KEEP': '1'}
+        remote = dict(S3_ENV, CLI_BACKUP_LOCAL_PERIODS='false')
+        with tempfile.TemporaryDirectory() as root:
+            self.settings(root, **daily, **keep)
+            self.settings(root, **remote, **keep)
+            self.settings(root, **remote, CLI_BACKUP_PERIOD_DAILY='false')
+            self.settings(root, **daily, CLI_BACKUP_LOCAL_PERIODS='false')
+            for invalid in (
+                *(dict(daily, CLI_BACKUP_LOCAL_KEEP=value) for value in ('0', '-1', '1.5', 'many')),
+                dict(daily, **keep, CLI_BACKUP_LOCAL_DAYS='10'),
+                dict(remote, **keep, CLI_BACKUP_LOCAL_ROOT=''),
+                dict(remote, **keep, CLI_BACKUP_PERIOD_DAILY='false'),
+                dict(keep, CLI_BACKUP_PERIOD_MONTHLY='false'),
+                dict(keep, CLI_BACKUP_PERIOD_WEEKLY='false'),
+                dict(daily, CLI_BACKUP_LOCAL_PERIODS='yes'),
+                {'CLI_BACKUP_LOCAL_PERIODS': 'false', 'CLI_BACKUP_PERIOD_MONTHLY': 'false'},
+                {'CLI_BACKUP_LOCAL_PERIODS': 'false', 'CLI_BACKUP_PERIOD_WEEKLY': 'false'},
+            ):
+                with self.subTest(invalid=invalid), self.assertRaises(ValueError):
+                    self.settings(root, **invalid)
+
+    def seed_s3(self, root, client):
+        for day in ('2026-05-30', '2026-05-31'):
+            artifact = root / day
+            artifact.write_bytes(day.encode())
+            manifest = make_manifest(artifact, 'project', 'mariadb', day + '.one.sql.gz', day + 'T03:00:00+00:00')
+            S3Storage(client, 'b', 'daily').put(artifact, manifest)
+
+    def test_remote_period_copies_do_not_require_local_history(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = PeriodS3()
+            settings = self.settings(root, **S3_ENV, CLI_BACKUP_LOCAL_PERIODS='false')
+            self.seed_s3(root, client)
+            with patch('boto3.client', return_value=client):
+                try:
+                    period_copies(settings, 'one', date(2026, 6, 3), root)
+                except ValueError as exc:
+                    self.fail(f'unexpected dependency on local history: {exc}')
+            self.assertEqual(client.data['weekly/project/mariadb/2026-05-30.one.sql.gz'], b'2026-05-30')
+            self.assertEqual(client.data['monthly/project/mariadb/2026-05-31.one.sql.gz'], b'2026-05-31')
+            self.assertFalse((root / '.state').exists())
+
+    def test_remote_periods_without_local_period_writes(self):
+        from cli_backup.scheduled import direct_period_backups
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = PeriodS3()
+            settings = self.settings(root, **S3_ENV, CLI_BACKUP_LOCAL_PERIODS='false', CLI_BACKUP_PERIOD_DAILY='false')
+            def capture(_settings, _cfg, _name, path, _tmp):
+                path.write_bytes(b'direct')
+            with patch('boto3.client', return_value=client), patch('cli_backup.scheduled.capture_source', side_effect=capture) as dump:
+                for _ in range(2):
+                    direct_period_backups(settings, None, 'one', root, datetime.fromisoformat('2026-06-03T03:00:00+00:00'))
+                dump.assert_called_once()
+            for period in ('weekly', 'monthly'):
+                key = period + '/project/mariadb/2026-06-03.one.sql.gz'
+                self.assertEqual(client.data[key], b'direct')
+                self.assertIn(key + '.json', client.data)
+                self.assertFalse((root / period).exists())
+
+    def test_count_pruning_waits_for_last_database_and_s3_period_retry(self):
+        from cli_backup.scheduled import main
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = PeriodS3()
+            env = dict(S3_ENV, CLI_BACKUP_LOCAL_PERIODS='false', CLI_BACKUP_LOCAL_KEEP='1',
+                       CLI_BACKUP_PROJECT_NAME='project', CLI_BACKUP_DB_CONTAINER='db',
+                       CLI_BACKUP_LOCAL_ROOT=tmp, CLI_BACKUP_PERIOD_WEEKLY='true')
+            daily = LocalStorage(root / 'daily')
+            old = []
+            for name in ('one', 'two'):
+                for day in ('2026-05-30', '2026-05-31'):
+                    artifact = root / 'input'
+                    artifact.write_bytes((name + day).encode())
+                    manifest = make_manifest(artifact, 'project', 'mariadb', f'{day}.{name}.sql.gz', day + 'T03:00:00Z')
+                    daily.put(artifact, manifest)
+                    S3Storage(client, 'b', 'daily').put(artifact, manifest)
+                    old.append(manifest)
+            def capture(_settings, _cfg, name, path, _tmp):
+                path.write_bytes(name.encode())
+            with (patch.dict('os.environ', env, clear=True), patch('boto3.client', return_value=client),
+                  patch('cli_backup.scheduled.connection', return_value=(None, ['one', 'two'], '')),
+                  patch('cli_backup.scheduled.lower_cpu_priority'), patch('cli_backup.scheduled.datetime') as clock,
+                  patch('cli_backup.scheduled.capture_source', side_effect=capture) as dump,
+                  patch('sys.stderr', new_callable=io.StringIO) as errors):
+                clock.now.return_value.astimezone.return_value = datetime.fromisoformat('2026-06-03T03:00:00+00:00')
+                client.reject = 'weekly/project/mariadb/2026-05-30.two.sql.gz'
+                self.assertEqual(main(['backup']), 1)
+                self.assertRegex(errors.getvalue(), 'two: .*weekly-publish.*s3')
+                for manifest in old:
+                    self.assertTrue(daily.verify(manifest))
+                    self.assertIn(manifest, daily.list('project', 'mariadb'))
+                client.reject = None
+                for _ in range(2):
+                    self.assertEqual(main(['backup']), 0, errors.getvalue())
+                self.assertEqual(dump.call_count, 2)
+            for manifest in old:
+                period = 'weekly' if manifest.artifact.startswith('2026-05-30') else 'monthly'
+                key = '/project/mariadb/' + manifest.artifact
+                self.assertEqual(client.data[period + key], client.data['daily' + key])
+                self.assertIn(period + key + '.json', client.data)
+            self.assertCountEqual([m.artifact for m in daily.list('project', 'mariadb')],
+                                  ['2026-06-03.one.sql.gz', '2026-06-03.two.sql.gz'])
+            for folder in ('weekly', 'monthly', '.state'):
+                self.assertFalse((root / folder).exists())
+
+    def test_disabled_local_periods_still_allow_reading_history(self):
+        from cli_backup.scheduled import main
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / 'input'
+            artifact.write_bytes(b'old')
+            name = '2026-05-31.one.sql.gz'
+            manifest = make_manifest(artifact, 'project', 'mariadb', name, '2026-05-31T03:00:00Z')
+            env = dict(S3_ENV, CLI_BACKUP_LOCAL_PERIODS='false', CLI_BACKUP_PROJECT_NAME='project',
+                       CLI_BACKUP_DB_CONTAINER='db', CLI_BACKUP_LOCAL_ROOT=tmp, CLI_BACKUP_PERIOD_WEEKLY='true')
+            for period in ('weekly', 'monthly'):
+                LocalStorage(root / period).put(artifact, manifest)
+                with (patch.dict('os.environ', env, clear=True), patch('boto3.client', return_value=PeriodS3()),
+                      patch('sys.stdout', new_callable=io.StringIO) as output):
+                    self.assertEqual(main(['list', '--period', period]), 0)
+                    self.assertIn(name, output.getvalue())
+                    self.assertEqual(main(['verify', '--period', period, '--file', name]), 0)
 
     def test_config_rejects_ambiguity_and_invalid_names(self):
         with tempfile.TemporaryDirectory() as root:
@@ -232,35 +394,11 @@ class ScheduledTests(unittest.TestCase):
                 self.assertEqual(len(LocalStorage(root / period).list('project', 'mariadb')), 1)
 
     def test_s3_period_copies_are_verified_and_idempotent(self):
-        import io
-        from botocore.exceptions import ClientError
-        from cli_backup.storage import S3Storage
-        class FakeS3:
-            def __init__(self): self.data = {}
-            def put_object(self, *, Bucket, Key, Body, IfNoneMatch):
-                if Key in self.data:
-                    raise ClientError({'Error': {'Code': 'PreconditionFailed'}}, 'PutObject')
-                self.data[Key] = Body.read() if hasattr(Body, 'read') else Body
-            def get_object(self, *, Bucket, Key):
-                if Key not in self.data:
-                    raise ClientError({'Error': {'Code': 'NoSuchKey'}}, 'GetObject')
-                return {'Body': io.BytesIO(self.data[Key])}
-            def head_object(self, *, Bucket, Key):
-                if Key not in self.data:
-                    raise ClientError({'Error': {'Code': '404'}}, 'HeadObject')
-                return {'ContentLength': len(self.data[Key])}
-            def get_paginator(self, _name): return self
-            def paginate(self, *, Bucket, Prefix):
-                return [{'Contents': [{'Key': k} for k in self.data if k.startswith(Prefix)]}]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             settings = self.settings(root)
-            client = FakeS3()
-            for day in ('2026-05-30', '2026-05-31'):
-                artifact = root / day
-                artifact.write_bytes(day.encode())
-                manifest = make_manifest(artifact, 'project', 'mariadb', day + '.one.sql.gz', day + 'T03:00:00+00:00')
-                S3Storage(client, 'b', 'daily').put(artifact, manifest)
+            client = PeriodS3()
+            self.seed_s3(root, client)
             def fake_stores(_settings, period): return [('s3', S3Storage(client, 'b', period))]
             with patch('cli_backup.scheduled.stores', side_effect=fake_stores):
                 period_copies(settings, 'one', date(2026, 6, 3), root)

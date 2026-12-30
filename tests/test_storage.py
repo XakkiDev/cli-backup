@@ -14,6 +14,84 @@ class FakeS3:
         self.data[Bucket, Key] = Body.read() if hasattr(Body, 'read') else Body
 
 
+class CountRetentionTests(unittest.TestCase):
+    def configure(self, tmp):
+        from cli_backup.scheduled import Settings
+        self.root = Path(tmp)
+        self.store = LocalStorage(self.root / 'daily')
+        self.settings = Settings.from_env({
+            'CLI_BACKUP_PROJECT_NAME': 'project', 'CLI_BACKUP_DB_CONTAINER': 'db',
+            'CLI_BACKUP_DB_NAME': 'one,two', 'CLI_BACKUP_LOCAL_ROOT': tmp,
+            'CLI_BACKUP_LOCAL_KEEP': '2', 'CLI_BACKUP_PERIOD_MONTHLY': 'false',
+        })
+
+    def seed(self, day, database='one', project='project', time='03:00:00Z'):
+        name = f'2026-05-{day}.{database}.sql.gz'
+        source = self.root / 'input'
+        source.write_bytes(name.encode())
+        manifest = make_manifest(source, project, 'mariadb', name, f'2026-05-{day}T{time}')
+        self.store.put(source, manifest)
+        return self.store.directory(manifest) / name
+
+    def prune(self):
+        from datetime import datetime
+        from cli_backup.scheduled import prune_local_periods
+        prune_local_periods(self.settings, datetime.fromisoformat('2026-06-03T03:00:00+00:00'))
+
+    def test_keep_per_database_by_instant_not_name_or_mtime(self):
+        import os
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.configure(tmp.name)
+        kept = []
+        for database in ('one', 'two'):
+            kept.append(self.seed('29', database, time='23:30:00-03:00'))
+            kept.append(self.seed('31', database))
+            self.seed('30', database, time='00:15:00+03:00')
+        for day in ('27', '28', '29'):
+            kept.extend([self.seed(day, 'other'), self.seed(day, project='other')])
+        for path in kept:
+            for file in (path, Path(str(path) + '.json')):
+                os.utime(file, (1, 1))
+        expected = {file: file.read_bytes() for path in kept for file in (path, Path(str(path) + '.json'))}
+        for _ in range(2):
+            self.prune()
+            self.assertEqual({p: p.read_bytes() for p in self.store.root.rglob('*') if p.is_file()}, expected)
+
+    def test_unsafe_history_blocks_removal_before_first_delete(self):
+        for kind in ('malformed', 'missing', 'size', 'checksum', 'artifact-link', 'manifest-link',
+                     'expired-link', 'directory-link'):
+            with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
+                self.configure(tmp)
+                for day in ('27', '28', '29', '30'):
+                    self.seed(day)
+                retained = self.seed('29', 'two')
+                expired = self.seed('28', 'two')
+                self.seed('30', 'two')
+                metadata = Path(str(retained) + '.json')
+                if kind == 'malformed':
+                    metadata.write_bytes(b'{')
+                elif kind == 'missing':
+                    retained.unlink()
+                elif kind == 'size':
+                    retained.write_bytes(b'x')
+                elif kind == 'checksum':
+                    retained.write_bytes(b'x' * retained.stat().st_size)
+                else:
+                    target = {'artifact-link': retained, 'manifest-link': metadata,
+                              'expired-link': expired, 'directory-link': retained.parent.parent}[kind]
+                    outside = self.root / 'outside'
+                    target.rename(outside)
+                    target.symlink_to(outside)
+                def snapshot():
+                    return {p: p.readlink() if p.is_symlink() else p.read_bytes()
+                            for p in self.root.rglob('*') if p.is_symlink() or p.is_file()}
+                before = snapshot()
+                with self.assertRaises((ValueError, OSError)):
+                    self.prune()
+                self.assertEqual(snapshot(), before)
+
+
 class StorageTests(unittest.TestCase):
     def test_history_rechecks_listed_missing_manifest(self):
         from botocore.exceptions import ClientError
