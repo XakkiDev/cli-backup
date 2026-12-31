@@ -79,11 +79,32 @@ monthly/<project>/<source>/YYYY-MM-DD.<database>.sql.gz
 
 SQLite uses `.sqlite.gz`. `CLI_BACKUP_PERIOD_DAILY` and `CLI_BACKUP_PERIOD_MONTHLY` default to `true`; `CLI_BACKUP_PERIOD_WEEKLY` defaults to `false`. With daily enabled, beginning on Wednesday or the third day of the month, the latest eligible daily copy from the preceding week or month is copied to the relevant period if missing. When both select the same Sunday, weekly chooses an earlier snapshot. With daily disabled, a new weekly or monthly snapshot is created on or after the threshold if the current period is missing. Run the command from an external scheduler, normally daily, so missed attempts can be retried. A completed period may not create a new snapshot on a repeated invocation.
 
-Daily publication checks only today's exact manifest per database and destination. Existing copies must agree and pass full checksum verification before reuse. A daily-only run does not scan history; weekly and monthly selection still use the catalog. For a listed S3 manifest returning `404`, `NoSuchKey` or `NotFound`, the CLI makes up to three reads and then lists the exact key again. It warns and skips only a confirmed disappearance. A still-listed missing manifest, a failed recheck or an access error fails that destination.
+Daily publication checks only today's exact manifest per database and destination. Existing copies must agree and pass full checksum verification before reuse. A daily-only run without retention does not scan history. Local retention separately scans local history, even on a daily-only run. Weekly and monthly selection uses the catalog at each participating destination. For a listed S3 manifest returning `404`, `NoSuchKey` or `NotFound`, the CLI makes up to three reads and then lists the exact key again. It warns and skips only a confirmed disappearance. A still-listed missing manifest, a failed recheck or an access error fails that destination.
 
-After attempting all databases, a failed backup reports the database, operation, destination and a safe reason on stderr and exits with status 1. Successful publications are retained; local pruning is skipped on failure. Retry with the same settings to repair missing destinations from a verified copy.
+Required destinations are attempted independently. After attempting all selected databases, a failed backup reports the database, operation, destination and a safe reason on stderr and exits with status 1. Successful publications are retained; local pruning is skipped on failure. Retry with the same settings to repair missing destinations from a verified copy.
 
-`CLI_BACKUP_LOCAL_DAYS` sets local retention, with minimum retention for period selection and idempotency. The object storage service controls S3 retention. Required destinations are attempted independently, and errors cause a nonzero exit. S3 publishing reads and verifies the complete uploaded object before publishing its manifest. The default CPU scheduling priority is `nice 10` for the CLI and container dump client; configure `CLI_BACKUP_CPU_NICE` from 0 to 19. This does not limit the database server's CPU or I/O.
+The object storage service controls S3 retention. S3 publishing reads and verifies the complete uploaded object before publishing its manifest. The default CPU scheduling priority is `nice 10` for the CLI and container dump client; configure `CLI_BACKUP_CPU_NICE` from 0 to 19. This does not limit the database server's CPU or I/O.
+
+### Local retention and S3-only periods (0.2.2)
+
+Existing schedules need no changes. By default, local weekly and monthly copies follow the schedule, and no local copies are pruned unless a retention policy is set.
+
+- `CLI_BACKUP_LOCAL_PERIODS` (`true` by default) controls local weekly and monthly publication, not daily backups. Set it to `false` to publish enabled weekly and monthly copies only to S3, including direct snapshots when daily backups are disabled. This requires configured S3 storage if either period is enabled. Existing local weekly and monthly files are neither migrated nor pruned in this mode. They remain available to list, verify and restore as before.
+- `CLI_BACKUP_LOCAL_DAYS` retains the existing age-based policy, including minimum retention windows for period selection and idempotency.
+- `CLI_BACKUP_LOCAL_KEEP` (unset by default) accepts a positive integer instead of `CLI_BACKUP_LOCAL_DAYS`. It requires `CLI_BACKUP_LOCAL_ROOT`, daily backups and no local weekly or monthly publication. Either disable both periods or set `CLI_BACKUP_LOCAL_PERIODS=false` with S3 configured.
+
+To keep two local daily copies per database while continuing daily and monthly backups to S3, keep the existing local root and S3 settings, remove `CLI_BACKUP_LOCAL_DAYS` from the effective environment, and set:
+
+```dotenv
+CLI_BACKUP_PERIOD_DAILY=true
+CLI_BACKUP_PERIOD_MONTHLY=true
+CLI_BACKUP_LOCAL_PERIODS=false
+CLI_BACKUP_LOCAL_KEEP=2
+```
+
+Check the configuration and verify the required S3 history before switching. The first successful run can prune existing local daily copies immediately. Count retention keeps the newest N artifact/manifest pairs per selected database by manifest timestamp, not file modification time. If fewer exist, it keeps them all. `--database` limits the backup and count retention to that database.
+
+Only after all required backups and period copies succeed does count retention check every selected local history. It checks manifest identity, regular files and sizes, and reads each retained artifact to verify SHA-256. A malformed or incomplete pair, a symlink or a failed integrity check stops this preflight before any deletion. Successful runs report `kept` and `removed` pair counts per database.
 
 ## Generic CLI
 
