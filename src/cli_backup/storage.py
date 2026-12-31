@@ -11,6 +11,7 @@ import stat
 import sys
 import tempfile
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
@@ -336,12 +337,8 @@ def s3_get(store: S3Storage, manifest: Manifest, target: BinaryIO) -> None:
         stream.close()
 
 
-def prune_local(store: LocalStorage, project: str, source: str, days: int, now) -> int:
-    """Remove indexed expired local copies without following directory symlinks."""
-    from datetime import datetime, timedelta, timezone
-    if days < 1:
-        raise ValueError('local retention days must be positive')
-    cutoff = now.astimezone(timezone.utc) - timedelta(days=days)
+@contextmanager
+def _retention_directory(store: LocalStorage, project: str, source: str):
     folder = (store.root / validate_project(project) / valid_name(source)).absolute()
     fd = os.open('/', os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -349,6 +346,76 @@ def prune_local(store: LocalStorage, project: str, source: str, days: int, now) 
             child = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
             os.close(fd)
             fd = child
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _regular_identity(info: os.stat_result) -> tuple[int, ...]:
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('non-regular local backup')
+    return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
+
+
+def prune_local_count(store: LocalStorage, project: str, source: str, suffixes: set[str], keep: int) -> int:
+    """Validate every selected history before unlinking any daily pair."""
+    if keep < 1 or not suffixes:
+        raise ValueError('invalid local retention scope')
+    histories: dict[str, list[Manifest]] = {suffix: [] for suffix in suffixes}
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with _retention_directory(store, project, source) as fd:
+        files = os.listdir(fd)
+        identities = {}
+        for artifact in {name.removesuffix('.json') for name in files}:
+            # Match the entire suffix after the date, not just the last database component.
+            day, separator, rest = artifact.partition('.')
+            suffix = separator + rest
+            if suffix not in histories:
+                continue
+            if not re.fullmatch(r'[0-9]{4}-[0-9]{2}-[0-9]{2}', day):
+                raise ValueError('invalid daily backup date')
+            datetime.fromisoformat(day)
+            name = artifact + '.json'
+            with os.fdopen(os.open(name, flags, dir_fd=fd), 'rb') as metadata:
+                identities[name] = _regular_identity(os.fstat(metadata.fileno()))
+                manifest = Manifest.decode(metadata.read(65537))
+            if (manifest.project, manifest.source, manifest.artifact) != (project, source, artifact):
+                raise ValueError('manifest identity mismatch')
+            info = os.stat(artifact, dir_fd=fd, follow_symlinks=False)
+            identities[artifact] = _regular_identity(info)
+            if info.st_size != manifest.size:
+                raise ValueError('backup checksum or size mismatch')
+            histories[suffix].append(manifest)
+
+        expired = []
+        for history in histories.values():
+            if not history:
+                raise ValueError('missing daily backup')
+            history.sort(key=lambda m: (datetime.fromisoformat(m.timestamp), m.artifact))
+            for manifest in history[-keep:]:
+                with os.fdopen(os.open(manifest.artifact, flags, dir_fd=fd), 'rb') as data:
+                    if _regular_identity(os.fstat(data.fileno())) != identities[manifest.artifact]:
+                        raise ValueError('local backup changed')
+                    if digest(data) != (manifest.sha256, manifest.size):
+                        raise ValueError('backup checksum or size mismatch')
+            expired.extend(history[:-keep])
+
+        for name, identity in identities.items():
+            if _regular_identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != identity:
+                raise ValueError('local backup changed')
+        for manifest in expired:
+            os.unlink(manifest.artifact + '.json', dir_fd=fd)
+            os.unlink(manifest.artifact, dir_fd=fd)
+        return len(expired)
+
+
+def prune_local(store: LocalStorage, project: str, source: str, days: int, now) -> int:
+    """Remove indexed expired local copies without following directory symlinks."""
+    from datetime import datetime, timedelta, timezone
+    if days < 1:
+        raise ValueError('local retention days must be positive')
+    cutoff = now.astimezone(timezone.utc) - timedelta(days=days)
+    with _retention_directory(store, project, source) as fd:
         removed = 0
         for name in os.listdir(fd):
             if not name.endswith('.json'):
@@ -374,8 +441,6 @@ def prune_local(store: LocalStorage, project: str, source: str, days: int, now) 
             except (FileNotFoundError, ValueError, TypeError):
                 continue
         return removed
-    finally:
-        os.close(fd)
 
 
 def write_private_copy(source: BinaryIO, destination: Path) -> None:

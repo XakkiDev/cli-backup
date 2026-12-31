@@ -21,9 +21,10 @@ from .config import read_project_env, validate_project
 from .cpu_priority import lower_cpu_priority, validate_cpu_nice
 from .mysql import MySQLConfig, count_mysql_objects, restore_mysql
 from .rehearsal import rehearse_mysql
-from .storage import LocalStorage, S3Storage, local_get, make_manifest, prune_local, s3_get, s3_list
+from .storage import LocalStorage, S3Storage, local_get, make_manifest, prune_local, prune_local_count, s3_get, s3_list
 
 NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,63}\Z')
+DATABASE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
 
 
 def flag(value: str, name: str) -> bool:
@@ -34,7 +35,7 @@ def flag(value: str, name: str) -> bool:
 
 def databases(value: str) -> list[str]:
     names = value.split(',')
-    if not names or any(not NAME.fullmatch(n) for n in names) or len(set(names)) != len(names):
+    if not names or any(not DATABASE.fullmatch(n) for n in names) or len(set(names)) != len(names):
         raise ValueError('CLI_BACKUP_DB_NAME must be a comma-separated list of distinct database names')
     return names
 
@@ -66,6 +67,8 @@ class Settings:
     container_runtime: str
     db_path: str
     s3_prefix: str
+    local_keep: int | None = None
+    local_periods: bool = True
 
     @classmethod
     def from_env(cls, env: dict[str, str]) -> Settings:
@@ -125,13 +128,24 @@ class Settings:
         monthly = flag(env.get('CLI_BACKUP_PERIOD_MONTHLY', 'true'), 'CLI_BACKUP_PERIOD_MONTHLY')
         if not any((daily, weekly, monthly)):
             raise ValueError('at least one period must be enabled')
+        local_periods = flag(env.get('CLI_BACKUP_LOCAL_PERIODS', 'true'), 'CLI_BACKUP_LOCAL_PERIODS')
+        if not local_periods and (weekly or monthly) and not bucket:
+            raise ValueError('CLI_BACKUP_LOCAL_PERIODS=false requires S3 for weekly or monthly copies')
+        keep = env.get('CLI_BACKUP_LOCAL_KEEP', '')
+        if keep:
+            if not re.fullmatch(r'[0-9]+', keep) or int(keep) < 1:
+                raise ValueError('CLI_BACKUP_LOCAL_KEEP must be a positive integer')
+            if env.get('CLI_BACKUP_LOCAL_DAYS'):
+                raise ValueError('CLI_BACKUP_LOCAL_KEEP and CLI_BACKUP_LOCAL_DAYS are mutually exclusive')
+            if not root or not daily or (local_periods and (weekly or monthly)):
+                raise ValueError('CLI_BACKUP_LOCAL_KEEP requires daily-only local backups')
         return cls(project, compose, container, service, host, port, names, user, password,
                    daily, weekly, monthly, root, bucket, env.get("CLI_BACKUP_S3_ENDPOINT", ""),
                    env.get("CLI_BACKUP_S3_REGION", ""), env.get("CLI_BACKUP_S3_KEY", ""),
                    env.get("CLI_BACKUP_S3_SECRET", ""), env.get("CLI_BACKUP_LOCAL_DAYS", ""),
                    env.get("CLI_BACKUP_TEMP_ROOT", ""), env.get("CLI_BACKUP_TEST_MYSQL_IMAGE", ""),
                    validate_cpu_nice(env.get("CLI_BACKUP_CPU_NICE", "10")), runtime, db_path,
-                   env.get("CLI_BACKUP_S3_PREFIX", "").strip("/"))
+                   env.get("CLI_BACKUP_S3_PREFIX", "").strip("/"), int(keep) if keep else None, local_periods)
 
 
 def container_info(settings: Settings) -> tuple[str, dict[str, str], str]:
@@ -327,6 +341,17 @@ def backup_suffix(settings: Settings, name: str) -> str:
     return '.' + name + '.' + extension
 
 
+def backup_database_name(settings: Settings, artifact: str) -> str | None:
+    extension = '.sqlite.gz' if settings.service == 'sqlite' else '.sql.gz'
+    match = re.fullmatch(r'\d{4}-\d{2}-\d{2}\.(' + DATABASE.pattern + ')' + re.escape(extension), artifact)
+    return match.group(1) if match else None
+
+
+def period_stores(settings: Settings, period: str):
+    # Filter publications only: historical local periods remain readable.
+    return [(label, store) for label, store in stores(settings, period) if settings.local_periods or label != 'local']
+
+
 def period_start(store, project: str, source: str, name: str, available) -> date:
     """Persist when this database joined the schedule, to avoid inventing pre-adoption gaps."""
     key = f'.cli-backup-start-{name}'
@@ -385,11 +410,11 @@ def period_copies(settings: Settings, name: str, today: date, tmp: Path) -> None
     previous_monday = today - timedelta(days=today.weekday() + 7)
     previous_sunday = previous_monday + timedelta(days=6)
     failures = []
-    for label, daily in stores(settings, 'daily'):
+    for label, daily in period_stores(settings, 'daily'):
         try:
             operation = 'daily-list'
             sources = [m for m in list_store(daily, settings.project, settings.service)
-                       if m.artifact.endswith(backup_suffix(settings, name))]
+                       if backup_database_name(settings, m.artifact) == name]
             operation = 'period-start'
             start = period_start(daily, settings.project, settings.service, name, sources)
             monthly = dict(stores(settings, 'monthly')).get(label)
@@ -398,8 +423,12 @@ def period_copies(settings: Settings, name: str, today: date, tmp: Path) -> None
             if settings.monthly:
                 operation = 'monthly-list'
                 monthly_selected = [m for m in list_store(monthly, settings.project, settings.service)
-                                    if m.artifact.endswith(backup_suffix(settings, name))
+                                    if backup_database_name(settings, m.artifact) == name
                                     and m.timestamp[:7] == previous_month_last.isoformat()[:7]]
+                if monthly_selected and not settings.local_periods:
+                    operation = 'monthly-verify'
+                    if not monthly.verify(monthly_selected[-1]):
+                        raise ValueError('S3 verification failed')
             if settings.monthly and previous_month_last >= start and today.day >= 3 and not monthly_selected:
                 candidates = [m for m in sources if m.timestamp[:7] == previous_month_last.isoformat()[:7]]
                 if not candidates:
@@ -415,8 +444,12 @@ def period_copies(settings: Settings, name: str, today: date, tmp: Path) -> None
             if settings.weekly and previous_sunday >= start and today.weekday() >= 2:
                 operation = 'weekly-list'
                 existing = [m for m in list_store(weekly, settings.project, settings.service)
-                            if m.artifact.endswith(backup_suffix(settings, name))
+                            if backup_database_name(settings, m.artifact) == name
                             and previous_monday <= date.fromisoformat(m.timestamp[:10]) <= previous_sunday]
+                if existing and not settings.local_periods:
+                    operation = 'weekly-verify'
+                    if not weekly.verify(existing[-1]):
+                        raise ValueError('S3 verification failed')
                 if not existing:
                     reserved = {m.artifact for m in monthly_selected}
                     candidates = [m for m in sources if previous_monday <= date.fromisoformat(m.timestamp[:10]) <= previous_sunday
@@ -532,13 +565,13 @@ def direct_period_backups(settings: Settings, cfg: MySQLConfig, name: str, tmp: 
     new_manifest = None
     failures = []
     for period in periods:
-        destinations = stores(settings, period)
+        destinations = period_stores(settings, period)
         existing = []
         missing = []
         for label, store in destinations:
             try:
                 candidates = [m for m in list_store(store, settings.project, settings.service)
-                              if m.artifact.endswith(backup_suffix(settings, name)) and
+                              if backup_database_name(settings, m.artifact) == name and
                               (m.timestamp[:7] == now.strftime('%Y-%m') if period == 'monthly'
                                else week_start <= date.fromisoformat(m.timestamp[:10]) <= now.date())]
                 if candidates:
@@ -583,7 +616,13 @@ def direct_period_backups(settings: Settings, cfg: MySQLConfig, name: str, tmp: 
         raise BackupFailure('period backup incomplete: ' + '; '.join(failures))
 
 
-def prune_local_periods(settings: Settings, now: datetime) -> None:
+def prune_local_periods(settings: Settings, now: datetime, names: list[str] | None = None) -> None:
+    if settings.local_keep is not None:
+        selected = databases(settings.names) if names is None else names
+        prune_local_count(LocalStorage(Path(settings.local_root).expanduser() / 'daily'),
+                          settings.project, settings.service, {backup_suffix(settings, name) for name in selected},
+                          settings.local_keep)
+        return
     retention = settings.local_days
     if not retention or not settings.local_root:
         return
@@ -591,6 +630,8 @@ def prune_local_periods(settings: Settings, now: datetime) -> None:
     if days < 1:
         raise ValueError('CLI_BACKUP_LOCAL_DAYS must be positive')
     for period in ('daily', 'weekly', 'monthly'):
+        if not settings.local_periods and period != 'daily':
+            continue
         minimum = (14 if settings.weekly or settings.monthly else 0) if period == 'daily' else (8 if period == 'weekly' else 35)
         period_days = max(days, minimum)
         folder = Path(settings.local_root).expanduser() / period / settings.project / settings.service
@@ -644,6 +685,8 @@ def main(argv=None) -> int:
             tmp = Path(directory)
             if args.action == 'backup':
                 failures = []
+                if args.database:
+                    names = [args.database]
                 for name in names:
                     try:
                         now = datetime.now().astimezone()
@@ -658,7 +701,11 @@ def main(argv=None) -> int:
                     sys.stdout.flush()
                     print('Backup failures:', *failures, sep='\n', file=sys.stderr)
                     return 1
-                prune_local_periods(settings, datetime.now().astimezone())
+                try:
+                    prune_local_periods(settings, datetime.now().astimezone(), names)
+                except Exception as exc:
+                    print(failure('retention', 'local', exc), file=sys.stderr)
+                    return 1
                 return 0
             chosen = dict(stores(settings, args.period)).get(args.storage)
             if chosen is None:
@@ -666,7 +713,7 @@ def main(argv=None) -> int:
             items = list_store(chosen, source_project, settings.service)
             source_database = args.source_database or (args.database if source_project == settings.project else None)
             if source_database:
-                items = [m for m in items if m.artifact.endswith(backup_suffix(settings, source_database))]
+                items = [m for m in items if backup_database_name(settings, m.artifact) == source_database]
             if args.action == 'list':
                 for item in items:
                     print(f'{item.artifact}\t{item.timestamp}\t{item.size}\t{item.sha256}')
@@ -675,21 +722,17 @@ def main(argv=None) -> int:
                 manifest = next((m for m in items if m.artifact == args.file), None)
             else:
                 if not args.database:
-                    suffix = '.sqlite.gz' if settings.service == 'sqlite' else '.sql.gz'
-                    available_names = {match.group(1) for item in items
-                                       if (match := re.fullmatch(r'\d{4}-\d{2}-\d{2}\.([A-Za-z0-9_][A-Za-z0-9_-]{0,63})' + re.escape(suffix), item.artifact))}
+                    available_names = {name for item in items if (name := backup_database_name(settings, item.artifact))}
                     if len(names) > 1 or (not names and len(available_names) > 1):
                         raise ValueError('--database is required when multiple databases are available')
                     if len(names) == 1:
-                        items = [item for item in items if item.artifact.endswith(backup_suffix(settings, names[0]))]
+                        items = [item for item in items if backup_database_name(settings, item.artifact) == names[0]]
                 manifest = items[-1] if items else None
             if manifest is None:
                 raise ValueError('backup not found')
-            suffix = '.sqlite.gz' if settings.service == 'sqlite' else '.sql.gz'
-            match = re.fullmatch(r'\d{4}-\d{2}-\d{2}\.([A-Za-z0-9_][A-Za-z0-9_-]{0,63})' + re.escape(suffix), manifest.artifact)
-            if not match:
+            selected = backup_database_name(settings, manifest.artifact)
+            if not selected:
                 raise ValueError('invalid scheduled backup filename')
-            selected = match.group(1)
             if source_project == settings.project and not args.source_database and names and selected not in names:
                 raise ValueError('selected database is not configured')
             if args.source_database and selected != args.source_database:
