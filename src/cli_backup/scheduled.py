@@ -13,7 +13,7 @@ from contextlib import closing
 import subprocess
 import sys
 import tempfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -24,7 +24,7 @@ from .rehearsal import rehearse_mysql
 from .storage import LocalStorage, S3Storage, local_get, make_manifest, prune_local, prune_local_count, s3_get, s3_list
 
 NAME = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_-]{0,63}\Z')
-DATABASE = re.compile(r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}')
+ARTIFACT_DATABASE = r'[A-Za-z0-9_][A-Za-z0-9_.-]{0,63}'
 
 
 def flag(value: str, name: str) -> bool:
@@ -35,7 +35,7 @@ def flag(value: str, name: str) -> bool:
 
 def databases(value: str) -> list[str]:
     names = value.split(',')
-    if not names or any(not DATABASE.fullmatch(n) for n in names) or len(set(names)) != len(names):
+    if not names or any(not NAME.fullmatch(n) for n in names) or len(set(names)) != len(names):
         raise ValueError('CLI_BACKUP_DB_NAME must be a comma-separated list of distinct database names')
     return names
 
@@ -343,13 +343,15 @@ def backup_suffix(settings: Settings, name: str) -> str:
 
 def backup_database_name(settings: Settings, artifact: str) -> str | None:
     extension = '.sqlite.gz' if settings.service == 'sqlite' else '.sql.gz'
-    match = re.fullmatch(r'\d{4}-\d{2}-\d{2}\.(' + DATABASE.pattern + ')' + re.escape(extension), artifact)
+    match = re.fullmatch(r'\d{4}-\d{2}-\d{2}\.(' + ARTIFACT_DATABASE + ')' + re.escape(extension), artifact)
     return match.group(1) if match else None
 
 
-def period_stores(settings: Settings, period: str):
-    # Filter publications only: historical local periods remain readable.
-    return [(label, store) for label, store in stores(settings, period) if settings.local_periods or label != 'local']
+def sibling_period(store: LocalStorage | S3Storage, period: str) -> LocalStorage | S3Storage:
+    if isinstance(store, LocalStorage):
+        return LocalStorage(store.root.with_name(period))
+    prefix, separator, _ = store.prefix.rpartition('/')
+    return S3Storage(store.client, store.bucket, prefix + separator + period)
 
 
 def period_start(store, project: str, source: str, name: str, available) -> date:
@@ -403,32 +405,31 @@ def period_start(store, project: str, source: str, name: str, available) -> date
     return date.fromisoformat(value)
 
 
-def period_copies(settings: Settings, name: str, today: date, tmp: Path) -> None:
+def period_copies(settings: Settings, name: str, today: date, tmp: Path, destinations=None) -> None:
     if not settings.weekly and not settings.monthly:
         return
     previous_month_last = today.replace(day=1) - timedelta(days=1)
     previous_monday = today - timedelta(days=today.weekday() + 7)
     previous_sunday = previous_monday + timedelta(days=6)
     failures = []
-    for label, daily in period_stores(settings, 'daily'):
+    if destinations is None:
+        destinations = stores(settings, 'daily')
+    for label, daily in destinations:
+        if label == 'local' and not settings.local_periods:
+            continue
         try:
             operation = 'daily-list'
             sources = [m for m in list_store(daily, settings.project, settings.service)
                        if backup_database_name(settings, m.artifact) == name]
             operation = 'period-start'
             start = period_start(daily, settings.project, settings.service, name, sources)
-            monthly = dict(stores(settings, 'monthly')).get(label)
-            weekly = dict(stores(settings, 'weekly')).get(label)
             monthly_selected = []
             if settings.monthly:
                 operation = 'monthly-list'
+                monthly = sibling_period(daily, 'monthly')
                 monthly_selected = [m for m in list_store(monthly, settings.project, settings.service)
                                     if backup_database_name(settings, m.artifact) == name
                                     and m.timestamp[:7] == previous_month_last.isoformat()[:7]]
-                if monthly_selected and not settings.local_periods:
-                    operation = 'monthly-verify'
-                    if not monthly.verify(monthly_selected[-1]):
-                        raise ValueError('S3 verification failed')
             if settings.monthly and previous_month_last >= start and today.day >= 3 and not monthly_selected:
                 candidates = [m for m in sources if m.timestamp[:7] == previous_month_last.isoformat()[:7]]
                 if not candidates:
@@ -443,13 +444,10 @@ def period_copies(settings: Settings, name: str, today: date, tmp: Path) -> None
                 print(f'{label}: monthly/{chosen.artifact}')
             if settings.weekly and previous_sunday >= start and today.weekday() >= 2:
                 operation = 'weekly-list'
+                weekly = sibling_period(daily, 'weekly')
                 existing = [m for m in list_store(weekly, settings.project, settings.service)
                             if backup_database_name(settings, m.artifact) == name
                             and previous_monday <= date.fromisoformat(m.timestamp[:10]) <= previous_sunday]
-                if existing and not settings.local_periods:
-                    operation = 'weekly-verify'
-                    if not weekly.verify(existing[-1]):
-                        raise ValueError('S3 verification failed')
                 if not existing:
                     reserved = {m.artifact for m in monthly_selected}
                     candidates = [m for m in sources if previous_monday <= date.fromisoformat(m.timestamp[:10]) <= previous_sunday
@@ -550,7 +548,7 @@ def backup_database(settings: Settings, cfg: MySQLConfig, name: str, tmp: Path, 
             failed.append(failure('daily-publish', label, exc))
     if failed:
         raise BackupFailure('daily backup incomplete: ' + '; '.join(failed))
-    period_copies(settings, name, now.date(), tmp)
+    period_copies(settings, name, now.date(), tmp, destinations)
 
 
 def direct_period_backups(settings: Settings, cfg: MySQLConfig, name: str, tmp: Path, now: datetime) -> None:
@@ -564,8 +562,13 @@ def direct_period_backups(settings: Settings, cfg: MySQLConfig, name: str, tmp: 
     new_artifact = None
     new_manifest = None
     failures = []
+    if not periods:
+        return
+    publication = settings if settings.local_periods else replace(settings, local_root='')
+    destinations = stores(publication, periods[0])
     for period in periods:
-        destinations = period_stores(settings, period)
+        if period != periods[0]:
+            destinations = [(label, sibling_period(store, period)) for label, store in destinations]
         existing = []
         missing = []
         for label, store in destinations:
@@ -619,9 +622,12 @@ def direct_period_backups(settings: Settings, cfg: MySQLConfig, name: str, tmp: 
 def prune_local_periods(settings: Settings, now: datetime, names: list[str] | None = None) -> None:
     if settings.local_keep is not None:
         selected = databases(settings.names) if names is None else names
-        prune_local_count(LocalStorage(Path(settings.local_root).expanduser() / 'daily'),
-                          settings.project, settings.service, {backup_suffix(settings, name) for name in selected},
-                          settings.local_keep)
+        suffixes = {backup_suffix(settings, name): name for name in selected}
+        counts = prune_local_count(LocalStorage(Path(settings.local_root).expanduser() / 'daily'),
+                                   settings.project, settings.service, set(suffixes), settings.local_keep)
+        for suffix, name in suffixes.items():
+            kept, removed = counts[suffix]
+            print(f'local: daily retention database={name} kept={kept} removed={removed}')
         return
     retention = settings.local_days
     if not retention or not settings.local_root:

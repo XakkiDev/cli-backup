@@ -357,8 +357,9 @@ def _regular_identity(info: os.stat_result) -> tuple[int, ...]:
     return info.st_dev, info.st_ino, info.st_size, info.st_ctime_ns
 
 
-def prune_local_count(store: LocalStorage, project: str, source: str, suffixes: set[str], keep: int) -> int:
-    """Validate every selected history before unlinking any daily pair."""
+def prune_local_count(store: LocalStorage, project: str, source: str, suffixes: set[str],
+                      keep: int) -> dict[str, tuple[int, int]]:
+    """Validate all histories before unlinking; return kept and removed pairs per suffix."""
     if keep < 1 or not suffixes:
         raise ValueError('invalid local retention scope')
     histories: dict[str, list[Manifest]] = {suffix: [] for suffix in suffixes}
@@ -387,7 +388,6 @@ def prune_local_count(store: LocalStorage, project: str, source: str, suffixes: 
                 raise ValueError('backup checksum or size mismatch')
             histories[suffix].append(manifest)
 
-        expired = []
         for history in histories.values():
             if not history:
                 raise ValueError('missing daily backup')
@@ -398,15 +398,18 @@ def prune_local_count(store: LocalStorage, project: str, source: str, suffixes: 
                         raise ValueError('local backup changed')
                     if digest(data) != (manifest.sha256, manifest.size):
                         raise ValueError('backup checksum or size mismatch')
-            expired.extend(history[:-keep])
 
         for name, identity in identities.items():
             if _regular_identity(os.stat(name, dir_fd=fd, follow_symlinks=False)) != identity:
                 raise ValueError('local backup changed')
-        for manifest in expired:
-            os.unlink(manifest.artifact + '.json', dir_fd=fd)
-            os.unlink(manifest.artifact, dir_fd=fd)
-        return len(expired)
+        counts = {}
+        for suffix, history in histories.items():
+            expired = history[:-keep]
+            for manifest in expired:
+                os.unlink(manifest.artifact + '.json', dir_fd=fd)
+                os.unlink(manifest.artifact, dir_fd=fd)
+            counts[suffix] = len(history) - len(expired), len(expired)
+        return counts
 
 
 def prune_local(store: LocalStorage, project: str, source: str, days: int, now) -> int:
